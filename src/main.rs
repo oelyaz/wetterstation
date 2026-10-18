@@ -9,15 +9,17 @@ pub mod mqtt;
 pub mod sensors;
 
 use core::panic::PanicInfo;
+use core::time::Duration as SleepDuration;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Timer};
 use esp_hal::{
     interrupt::software::SoftwareInterruptControl,
-    rtc_cntl::{Rtc, RwdtStage},
+    rtc_cntl::{sleep::TimerWakeupSource, Rtc, RwdtStage},
     timer::timg::TimerGroup,
     Config,
 };
+
+const SLEEP_SECS: u64 = 120;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -41,40 +43,33 @@ async fn main(spawner: Spawner) -> !{
     let software_interrupts = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, software_interrupts.software_interrupt0);
 
-    // Hardware watchdog: any task hanging for >60s triggers a system reset.
-    // TIMG0 is owned by esp_rtos, so we use the RTC watchdog instead.
+    // Backstop for the active window only: if bring-up wedges, reset and retry
+    // the cycle. Disabled before deep sleep further down. TIMG0 is owned by
+    // esp_rtos, so we use the RTC watchdog.
     let mut rtc = Rtc::new(peripherals.LPWR);
     rtc.rwdt.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(60));
     rtc.rwdt.enable();
-    defmt::info!("RWDT enabled with 60s timeout.");
 
-    let (wifi_controller, stack, runner) = network::init_wifi_and_net(peripherals.WIFI);
-
-    // spawn network task
+    let (mut wifi_controller, stack, runner) = network::init_wifi_and_net(peripherals.WIFI);
     spawner.spawn(network::net_task(runner)).unwrap();
-    // connect to wifi
-    spawner.spawn(network::wifi_connection_task(wifi_controller)).unwrap();
 
-    // wait for wifi stack
-    while !stack.is_config_up() {
-        Timer::after(Duration::from_secs(3)).await;
+    if network::connect(&mut wifi_controller, stack).await {
+        let readings = sensors::read_all(
+            peripherals.I2C0,
+            peripherals.GPIO22,
+            peripherals.GPIO23,
+            peripherals.ADC1,
+            peripherals.GPIO0,
+        )
+        .await;
+        mqtt::publish_once(stack, &readings).await;
+    } else {
+        defmt::warn!("WiFi bring-up failed, sleeping to retry next cycle");
     }
 
-    spawner.spawn(mqtt::mqtt_task(stack)).unwrap();
-    spawner.spawn(sensors::sensor_task(peripherals.I2C0,
-                                       peripherals.GPIO22,
-                                       peripherals.GPIO23,
-                                       peripherals.ADC1,
-                                       peripherals.GPIO0
-    )).unwrap();
-
-    let mut ticks: u32 = 0;
-    loop {
-        rtc.rwdt.feed();
-        if ticks % 4 == 0 {
-            defmt::info!("alive, uptime ~{} min", ticks / 4);
-        }
-        ticks = ticks.wrapping_add(1);
-        Timer::after(Duration::from_secs(15)).await;
-    }
+    // RWDT lives in the RTC domain and would fire mid-sleep; disable it before
+    // entering deep sleep. Wake-up is a full chip reset, so this never returns.
+    rtc.rwdt.disable();
+    defmt::info!("Deep sleeping for {}s", SLEEP_SECS);
+    rtc.sleep_deep(&[&TimerWakeupSource::new(SleepDuration::from_secs(SLEEP_SECS))]);
 }
