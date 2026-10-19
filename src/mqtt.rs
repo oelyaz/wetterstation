@@ -76,9 +76,9 @@ pub async fn publish_once(stack: embassy_net::Stack<'static>, readings: &[sensor
                 topic_str = "wetterstation/balkon/wind";
                 write!(&mut payload_buf, "{{\"m/s\": {:.1}}}", speed).unwrap();
             }
-            sensors::SensorReading::Battery { percent } => {
+            sensors::SensorReading::Battery { percent, volts } => {
                 topic_str = "wetterstation/balkon/akku";
-                write!(&mut payload_buf, "{{\"percent\": {:.1}}}", percent).unwrap();
+                write!(&mut payload_buf, "{{\"percent\": {:.1}, \"volts\": {:.2}}}", percent, volts).unwrap();
             }
         };
 
