@@ -11,7 +11,11 @@ import traceback
 import FreeCAD as App
 import Import
 
-SOURCES = ["panel_mount.FCStd"]
+# FreeCAD file -> {STEP path under STEP/: body labels, empty for all bodies}
+SOURCES = {
+    "case.FCStd": {"imported/panel_mount.step": []},
+    "station.FCStd": {"station_case.step": ["Case"], "station_lid.step": ["Lid"]},
+}
 
 
 def say(msg):
@@ -22,16 +26,17 @@ def say(msg):
 
 try:
     cad = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for name in SOURCES:
+    for name, targets in SOURCES.items():
         doc = App.openDocument(os.path.join(cad, name))
         doc.recompute()
         broken = [o.Name for o in doc.Objects if {"Invalid", "Error"} & set(o.State)]
         if broken:
             raise RuntimeError(f"{name}: features failed to recompute: {broken}")
-        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
-        out = os.path.join(cad, "STEP", "imported", name.replace(".FCStd", ".step"))
-        Import.export(bodies, out)
-        say(f"exported {len(bodies)} body from {name} -> {os.path.relpath(out, cad)}")
+        for step_name, labels in targets.items():
+            bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and (not labels or o.Label in labels)]
+            out = os.path.join(cad, "STEP", step_name)
+            Import.export(bodies, out)
+            say(f"exported {len(bodies)} bodies from {name} -> {os.path.relpath(out, cad)}")
         App.closeDocument(doc.Name)
 except Exception:
     say(traceback.format_exc())
