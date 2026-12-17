@@ -28,6 +28,10 @@ pgdata/
 
 # secrets
 config.toml
+display/include/config.h
 .env
+
+# PlatformIO build output
+.pio/
 
 *.jpg
