@@ -8,19 +8,29 @@
 #include <esp_sleep.h>
 #include <esp_timer.h>
 
+#include <atomic>
+
 #include "config.h"
 
 constexpr int FRAME_BYTES = 800 * 480 / 8;
 constexpr uint32_t DEFAULT_SLEEP_SECS = 600;
 constexpr uint32_t MIN_SLEEP_SECS = 60;
 constexpr uint32_t MAX_SLEEP_SECS = 24 * 60 * 60;
-constexpr uint64_t MAX_AWAKE_SECS = 45;
+constexpr uint64_t MAX_AWAKE_SECS = 45; // per refresh
+constexpr uint32_t DEBOUNCE_MS = 30;
+constexpr uint32_t NEXT_PRESS_MS = 500; // wait this long for another press before loading a screen
 constexpr gpio_num_t PANEL_POWER = static_cast<gpio_num_t>(TFT_ENABLE);
 
 // The board has a pull-up resistor on each button, so a pressed button reads low.
-constexpr gpio_num_t BUTTON_PREVIOUS = GPIO_NUM_2; // previous screen
-constexpr gpio_num_t BUTTON_NEXT = GPIO_NUM_3;     // next screen
-constexpr gpio_num_t BUTTON_ITEM = GPIO_NUM_5;     // next photo
+struct Button {
+  gpio_num_t pin;
+  std::atomic<int> presses; // not handled yet
+  volatile uint32_t lastEdgeMs;
+};
+static Button previousButton = {GPIO_NUM_2}; // previous screen
+static Button nextButton = {GPIO_NUM_3};     // next screen
+static Button itemButton = {GPIO_NUM_5};     // next photo
+static Button *const BUTTONS[] = {&previousButton, &nextButton, &itemButton};
 
 // RTC memory survives deep sleep. A reset clears it, which forces a full scan and a redraw.
 RTC_DATA_ATTR uint8_t apBssid[6];
@@ -32,22 +42,55 @@ RTC_DATA_ATTR int item = 0;
 static uint32_t sleepSecs = DEFAULT_SLEEP_SECS;
 static EPaper epaper;
 
-static void handleButtons() {
-  const uint64_t pressed = esp_sleep_get_ext1_wakeup_status(); // 0 after a timer wake-up
-  if (pressed & BIT64(BUTTON_PREVIOUS)) screen--;
-  if (pressed & BIT64(BUTTON_NEXT)) screen++;
-  if (pressed & BIT64(BUTTON_ITEM)) item++;
+static void ARDUINO_ISR_ATTR onButtonEdge(void *arg) {
+  Button *button = static_cast<Button *>(arg);
+  const uint32_t now = millis();
+  // The contacts bounce on press and release, so only an edge after a quiet time counts.
+  if (digitalRead(button->pin) == LOW && now - button->lastEdgeMs > DEBOUNCE_MS) button->presses++;
+  button->lastEdgeMs = now;
+}
+
+static void startButtons() {
+  const uint64_t wokenBy = esp_sleep_get_ext1_wakeup_status(); // 0 after a timer wake-up
+  for (Button *button : BUTTONS) {
+    if (wokenBy & BIT64(button->pin)) button->presses = 1;
+    button->lastEdgeMs = millis();
+    rtc_gpio_hold_dis(button->pin); // deep sleep latches the pin
+    pinMode(button->pin, INPUT);
+    attachInterruptArg(button->pin, onButtonEdge, button, CHANGE);
+  }
+}
+
+static bool hasPresses() {
+  for (const Button *button : BUTTONS) {
+    if (button->presses != 0) return true;
+  }
+  return false;
+}
+
+static void waitForLastPress() {
+  for (const Button *button : BUTTONS) {
+    while (millis() - button->lastEdgeMs < NEXT_PRESS_MS) delay(10);
+  }
+}
+
+static void applyPresses() {
+  const int steps = nextButton.presses.exchange(0) - previousButton.presses.exchange(0);
+  screen += steps;
+  item += itemButton.presses.exchange(0);
   // The new screen can be older than the one on the panel, so request it without a date.
-  if (pressed & (BIT64(BUTTON_PREVIOUS) | BIT64(BUTTON_NEXT))) lastModified[0] = '\0';
+  if (steps != 0) lastModified[0] = '\0';
 }
 
 static void enableButtonWakeup() {
   uint64_t released = 0;
-  for (const gpio_num_t button : {BUTTON_PREVIOUS, BUTTON_NEXT, BUTTON_ITEM}) {
-    rtc_gpio_hold_dis(button); // deep sleep latches the pin
-    pinMode(button, INPUT);
-    // Skip a button that is stuck, otherwise it would wake the board all the time.
-    if (digitalRead(button) == HIGH) released |= BIT64(button);
+  for (const Button *button : BUTTONS) {
+    // Skip a button that is held down, otherwise it would wake the board all the time.
+    if (digitalRead(button->pin) == HIGH) {
+      released |= BIT64(button->pin);
+    } else {
+      sleepSecs = min(sleepSecs, DEFAULT_SLEEP_SECS); // it works again after the next wake-up
+    }
   }
   if (released != 0) esp_sleep_enable_ext1_wakeup(released, ESP_EXT1_WAKEUP_ANY_LOW);
 }
@@ -72,6 +115,8 @@ static bool waitForWifi(uint32_t timeoutMs) {
 }
 
 static bool connectWifi() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+
   IPAddress ip, netmask;
   if (!ip.fromString(STATIC_IP) || !netmask.fromString(NETMASK)) {
     Serial.println("Invalid IP address in config.h");
@@ -124,32 +169,46 @@ static bool fetchFrame(String &modified) {
   return received == FRAME_BYTES;
 }
 
+static void refresh() {
+  sleepSecs = DEFAULT_SLEEP_SECS;
+  const bool connected = connectWifi();
+  if (hasPresses()) waitForLastPress();
+  applyPresses();
+
+  String modified;
+  const bool hasNewFrame = connected && fetchFrame(modified);
+  if (hasPresses()) return; // drawing takes seconds, so skip this screen
+  WiFi.mode(WIFI_OFF);
+
+  if (hasNewFrame) {
+    static bool started = false;
+    if (!started) epaper.begin();
+    started = true;
+    epaper.update();
+    strlcpy(lastModified, modified.c_str(), sizeof(lastModified));
+  }
+}
+
 void setup() {
+  startButtons(); // first, so that quick presses count
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(PANEL_POWER);
 
   Serial.begin(115200);
-  handleButtons();
 
   // Backstop: the panel driver waits for BUSY without a timeout, which would drain the battery.
   esp_timer_handle_t backstop;
   esp_timer_create_args_t args = {};
   args.callback = [](void *) { goToSleep(); };
   ESP_ERROR_CHECK(esp_timer_create(&args, &backstop));
-  ESP_ERROR_CHECK(esp_timer_start_once(backstop, MAX_AWAKE_SECS * 1000000ULL));
 
-  String modified;
-  const bool hasNewFrame = connectWifi() && fetchFrame(modified);
-  WiFi.mode(WIFI_OFF);
-
-  if (hasNewFrame) {
-    epaper.begin();
-    epaper.update();
-    strlcpy(lastModified, modified.c_str(), sizeof(lastModified));
-  }
-
-  Serial.printf("Awake for %lu ms, sleeping for %lu s\n", millis(), static_cast<unsigned long>(sleepSecs));
-  delay(50); // let USB send the last line
+  do {
+    esp_timer_stop(backstop); // fails on the first pass, because it isn't running yet
+    ESP_ERROR_CHECK(esp_timer_start_once(backstop, MAX_AWAKE_SECS * 1000000ULL));
+    refresh();
+    Serial.printf("Awake for %lu ms, sleeping for %lu s\n", millis(), static_cast<unsigned long>(sleepSecs));
+    delay(50); // let USB send the last line
+  } while (hasPresses());
   goToSleep();
 }
 

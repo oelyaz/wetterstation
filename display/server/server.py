@@ -28,6 +28,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 WIDTH, HEIGHT = 800, 480
 BLACK, WHITE = 0, 1
+BAR = 44  # height of the bar with the screen icons
 LEFT, TOP, RIGHT, BOTTOM = 70, 250, 770, 435  # chart area
 TIMEZONE = ZoneInfo(os.environ.get("TZ", "Europe/Berlin"))
 MAX_GAP = timedelta(minutes=30)
@@ -153,11 +154,11 @@ def render_weather(latest, history, now):
         draw.text((540, top + 45), text, BLACK, value, anchor="ls")
 
     when = local(timestamp)
+    text, color = f"{when:%b} {when.day}, {when:%H:%M}", BLACK
     if now - timestamp > MAX_GAP:
-        draw.rectangle((0, 0, WIDTH, 32), BLACK)
-        draw.text((WIDTH / 2, 16), f"No new data since {when:%b} {when.day}, {when:%H:%M}", WHITE, label, anchor="mm")
-    else:
-        draw.text((RIGHT, 16), f"{when:%b} {when.day}, {when:%H:%M}", BLACK, label, anchor="rm")
+        draw.rectangle((430, 0, WIDTH, BAR), BLACK)
+        text, color = f"No new data since {text}", WHITE
+    draw.text((RIGHT, BAR / 2), text, color, label, anchor="rm")
 
     draw_chart(draw, timestamp, history)
     return image
@@ -205,7 +206,7 @@ def render_forecast(forecast, now):
 
     image, draw = new_image()
     small, medium, large = (ImageFont.load_default(size) for size in (20, 32, 46))
-    draw.text((30, 48), "Munich, next 7 hours", BLACK, medium, anchor="ls")
+    draw.text((RIGHT, BAR / 2), "Munich, next 7 hours", BLACK, small, anchor="rm")
     for index, (hour, code, daylight, celsius, rain, probability) in enumerate(hours):
         x = 70 + 110 * index
         if index:
@@ -223,48 +224,89 @@ def render_markets(markets):
     """Takes a list of (title, number format, daily prices from oldest to newest)."""
     image, draw = new_image()
     small, large = ImageFont.load_default(20), ImageFont.load_default(44)
-    draw.line([(WIDTH / 2, 20), (WIDTH / 2, HEIGHT - 20)], BLACK)
-    draw.line([(20, HEIGHT / 2), (WIDTH - 20, HEIGHT / 2)], BLACK)
+    height = (HEIGHT - BAR) // 2
+    draw.line([(WIDTH / 2, BAR), (WIDTH / 2, HEIGHT)], BLACK)
+    draw.line([(0, BAR + height), (WIDTH, BAR + height)], BLACK)
     for index, (title, style, prices) in enumerate(markets):
-        left, top = index % 2 * 400 + 25, index // 2 * 240
+        left, top = index % 2 * 400 + 25, BAR + index // 2 * height
         right = left + 350
-        draw.text((left, top + 32), title, BLACK, small, anchor="ls")
+        draw.text((left, top + 30), title, BLACK, small, anchor="ls")
         prices = [(date.fromisoformat(row["date"]), row["close"]) for row in prices or [] if row["close"]]
         if len(prices) < 2:
-            draw.text((left, top + 80), "No data", BLACK, large, anchor="ls")
+            draw.text((left, top + 74), "No data", BLACK, large, anchor="ls")
             continue
 
         end, last = prices[-1]
         prices = [(day, close) for day, close in prices if end - day <= timedelta(days=92)]
         start, low, high = prices[0][0], min(close for _, close in prices), max(close for _, close in prices)
-        draw.text((right, top + 32), f"{end:%b} {end.day}", BLACK, small, anchor="rs")
-        draw.text((left, top + 78), f"{last:{style}}", BLACK, large, anchor="ls")
-        draw.text((right, top + 78), f"{last / prices[-2][1] - 1:+.2%}", BLACK, ImageFont.load_default(30), anchor="rs")
+        draw.text((right, top + 30), f"{end:%b} {end.day}", BLACK, small, anchor="rs")
+        draw.text((left, top + 74), f"{last:{style}}", BLACK, large, anchor="ls")
+        draw.text((right, top + 74), f"{last / prices[-2][1] - 1:+.2%}", BLACK, ImageFont.load_default(30), anchor="rs")
         line = [
             (
                 left + (day - start) / (end - start) * 350,
-                top + 195 - (close - low) / ((high - low) or 1) * 95,
+                top + 177 - (close - low) / ((high - low) or 1) * 85,
             )
             for day, close in prices
         ]
         draw.line(line, BLACK, width=2)
-        draw.text((left, top + 225), f"Since {start:%b} {start.day}", BLACK, small, anchor="ls")
-        draw.text((right, top + 225), f"{low:{style}} to {high:{style}}", BLACK, small, anchor="rs")
+        draw.text((left, top + 206), f"Since {start:%b} {start.day}", BLACK, small, anchor="ls")
+        draw.text((right, top + 206), f"{low:{style}} to {high:{style}}", BLACK, small, anchor="rs")
     return image
 
 
 def render_photo(path):
+    image, _ = new_image()
     with Image.open(path) as photo:
-        # Converting to "1" dithers the gray tones.
-        return ImageOps.pad(ImageOps.exif_transpose(photo).convert("L"), (WIDTH, HEIGHT), color=255).convert("1")
+        photo = ImageOps.exif_transpose(photo).convert("L")
+    # Converting to "1" dithers the gray tones.
+    image.paste(ImageOps.pad(photo, (WIDTH, HEIGHT - BAR), color=255).convert("1"), (0, BAR))
+    return image
 
 
 def render_error(error):
     image, draw = new_image()
     text = textwrap.fill(f"{type(error).__name__}: {error}", 60, max_lines=8)
-    draw.text((30, 60), "This screen isn't available", BLACK, ImageFont.load_default(32), anchor="ls")
-    draw.multiline_text((30, 90), text, BLACK, ImageFont.load_default(20), spacing=10)
+    draw.text((30, 110), "This screen isn't available", BLACK, ImageFont.load_default(32), anchor="ls")
+    draw.multiline_text((30, 140), text, BLACK, ImageFont.load_default(20), spacing=10)
     return image
+
+
+def draw_thermometer(draw, x, y, ink, paper):
+    draw.rounded_rectangle((x - 5, y - 16, x + 5, y + 8), 5, paper, ink, width=2)
+    draw.circle((x, y + 9), 8, ink)
+    draw.line([(x, y - 6), (x, y + 9)], ink, width=4)
+
+
+def draw_cloud(draw, x, y, ink, paper):
+    draw.circle((x - 9, y + 3), 8, ink)
+    draw.circle((x + 1, y - 4), 11, ink)
+    draw.circle((x + 11, y + 3), 8, ink)
+    draw.rectangle((x - 9, y + 3, x + 11, y + 11), ink)
+
+
+def draw_line_chart(draw, x, y, ink, paper):
+    draw.line([(x - 16, y - 14), (x - 16, y + 14), (x + 17, y + 14)], ink, width=3)
+    draw.line([(x - 10, y + 7), (x - 3, y - 2), (x + 4, y + 3), (x + 15, y - 11)], ink, width=3)
+
+
+def draw_picture(draw, x, y, ink, paper):
+    draw.rectangle((x - 18, y - 14, x + 18, y + 14), paper, ink, width=3)
+    draw.circle((x + 8, y - 5), 3, ink)
+    draw.polygon([(x - 14, y + 11), (x - 5, y - 5), (x + 3, y + 5), (x + 7, y + 1), (x + 14, y + 11)], ink)
+
+
+def draw_bar(image, current):
+    """Draws the icon of each screen, with the current one on a black background."""
+    draw = ImageDraw.Draw(image)
+    draw.line([(0, BAR), (WIDTH, BAR)], BLACK)
+    for index, (_, _, icon) in enumerate(SCREENS):
+        x = 50 + 80 * index
+        ink, paper = BLACK, WHITE
+        if index == current:
+            ink, paper = WHITE, BLACK
+            draw.rectangle((x - 40, 0, x + 39, BAR), BLACK)
+        icon(draw, x, BAR // 2, ink, paper)
 
 
 def weather(item):
@@ -294,7 +336,12 @@ def photo(item):
 
 # The seconds are the time until the display checks the screen again. A button wakes it earlier.
 # None is 1 minute after the next full hour, when the forecast moves on.
-SCREENS = [(weather, 600), (forecast, None), (markets, 3600), (photo, 86400)]
+SCREENS = [
+    (weather, 600, draw_thermometer),
+    (forecast, None, draw_cloud),
+    (markets, 3600, draw_line_chart),
+    (photo, 86400, draw_picture),
+]
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -313,18 +360,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_error(400)
             return
 
-        render, sleep_seconds = SCREENS[screen % len(SCREENS)]
+        screen %= len(SCREENS)
+        render, sleep_seconds, _ = SCREENS[screen]
         with self.lock:
             try:
-                self.update_frame(render.__name__, render(item))
+                self.update_frame(screen, render(item))
                 self.sleep_seconds = sleep_seconds or 3660 - int(time.time()) % 3600
             except Exception as error:
                 traceback.print_exc()
                 if "If-Modified-Since" in self.headers:
                     self.send_error(503)  # the display keeps its current image
                     return
-                self.update_frame(render.__name__, render_error(error))
-        self.path = f"/{render.__name__}{url.path[-4:]}"
+                self.update_frame(screen, render_error(error))
+        self.path = f"/{screen}{url.path[-4:]}"
         super().do_GET()
 
     def end_headers(self):
@@ -332,8 +380,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("X-Sleep-Seconds", str(self.sleep_seconds))
         super().end_headers()
 
-    def update_frame(self, name, image):
-        frame = pathlib.Path(self.directory, f"{name}.bin")
+    def update_frame(self, screen, image):
+        draw_bar(image, screen)
+        frame = pathlib.Path(self.directory, f"{screen}.bin")
         # An unchanged file keeps its modification time, so the base class answers 304.
         if frame.exists() and frame.read_bytes() == image.tobytes():
             return

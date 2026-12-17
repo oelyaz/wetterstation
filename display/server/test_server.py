@@ -52,8 +52,8 @@ class RenderTest(unittest.TestCase):
         reading, points = (NOW, 1.0, 50.0, 1000.0), history([23.5, 24])
         fresh = render_weather(reading, points, NOW + timedelta(minutes=10))
         old = render_weather(reading, points, NOW + timedelta(minutes=31))
-        self.assertEqual(black_pixels(fresh, (0, 0, 100, 32)), 0)
-        self.assertEqual(black_pixels(old, (0, 0, 100, 32)), 3200)
+        self.assertEqual(black_pixels(fresh, (430, 0, 500, 44)), 0)
+        self.assertEqual(black_pixels(old, (430, 0, 440, 44)), 440)
         self.assertEqual(old.tobytes(), render_weather(reading, points, NOW + timedelta(days=9)).tobytes())
 
     def test_line_breaks_at_a_data_gap(self):
@@ -96,8 +96,8 @@ class RenderTest(unittest.TestCase):
     def test_one_missing_market_keeps_the_others(self):
         prices = [{"date": f"2026-01-{day:02}", "close": 1 + day / 100} for day in range(1, 15)]
         image = render_markets([("A", ".2f", None), ("B", ".2f", prices), ("C", ".2f", []), ("D", ".2f", prices)])
-        self.assertEqual(black_pixels(image, (25, 100, 375, 195)), 0)
-        self.assertGreater(black_pixels(image, (425, 100, 775, 195)), 0)
+        self.assertEqual(black_pixels(image, (25, 130, 375, 225)), 0)
+        self.assertGreater(black_pixels(image, (425, 130, 775, 225)), 0)
 
     def test_failed_request_keeps_the_old_data_and_waits(self):
         answers = [mock.mock_open(read_data=b"[1]")(), OSError("offline")]
@@ -138,13 +138,13 @@ class HandlerTest(unittest.TestCase):
         return response, response.read()
 
     def test_photos_wrap_around_and_unchanged_photos_return_304(self):
-        Image.new("L", (80, 48), 0).save(self.photos / "a.png")
-        Image.new("L", (80, 48), 255).save(self.photos / "b.JPG")
+        Image.new("L", (200, 109), 0).save(self.photos / "a.png")
+        Image.new("L", (200, 109), 255).save(self.photos / "b.JPG")
         (self.photos / "._a.png").write_text("macOS metadata")
         response, black = self.get("/frame.bin?screen=-1&item=0")
         self.assertEqual((response.status, response.headers["X-Sleep-Seconds"]), (200, "86400"))
-        self.assertEqual(black, bytes(48000))
-        self.assertEqual(self.get("/frame.bin?screen=3&item=1")[1], b"\xff" * 48000)
+        self.assertEqual(black[4500:], bytes(43500))
+        self.assertEqual(self.get("/frame.bin?screen=3&item=1")[1][4500:], b"\xff" * 43500)
 
         response, frame = self.get("/frame.bin?screen=7&item=2")
         self.assertEqual(frame, black)
@@ -156,6 +156,13 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual((response.status, len(frame), response.headers["X-Sleep-Seconds"]), (200, 48000, None))
         response, _ = self.get("/frame.bin?screen=3", If_Modified_Since=response.headers["Last-Modified"])
         self.assertEqual(response.status, 503)
+
+    def test_bar_marks_the_current_screen(self):
+        for current in range(4):
+            data = self.get(f"/frame.bin?screen={current}")[1]
+            image = Image.frombytes("1", (WIDTH, HEIGHT), data)
+            black = [black_pixels(image, (10 + 80 * index, 0, 14 + 80 * index, server.BAR)) for index in range(4)]
+            self.assertEqual(black, [4 * server.BAR if index == current else 0 for index in range(4)])
 
     def test_bad_requests(self):
         self.assertEqual(self.get("/frame.bin?screen=x")[0].status, 400)
