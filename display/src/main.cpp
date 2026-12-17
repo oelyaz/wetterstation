@@ -1,6 +1,8 @@
 // Wakes up on a timer or a button, downloads a pre-rendered frame, draws it, and goes back to deep sleep.
+// The last frame of each screen stays in flash, so a button press can show it before the download.
 #include <Arduino.h>
 #include <HTTPClient.h>
+#include <LittleFS.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
 #include <driver/gpio.h>
@@ -17,6 +19,9 @@
 #include "config.h"
 
 constexpr int FRAME_BYTES = 800 * 480 / 8;
+constexpr int SCREEN_COUNT = 4; // must match SCREENS in server.py
+constexpr int WEATHER_SCREEN = 0;
+constexpr time_t WEATHER_MAX_AGE_SECS = 600; // don't show older readings before the download
 constexpr uint32_t DEFAULT_SLEEP_SECS = 600;
 constexpr uint32_t MIN_SLEEP_SECS = 60;
 constexpr uint32_t MAX_SLEEP_SECS = 24 * 60 * 60;
@@ -47,9 +52,10 @@ RTC_DATA_ATTR int stubChangedMs[BUTTON_COUNT];
 // RTC memory survives deep sleep. A reset clears it, which forces a full scan and a redraw.
 RTC_DATA_ATTR uint8_t apBssid[6];
 RTC_DATA_ATTR int32_t apChannel = 0; // 0 = no access point cached
-RTC_DATA_ATTR char lastModified[40];
-RTC_DATA_ATTR int screen = 0; // the server wraps both numbers around
-RTC_DATA_ATTR int item = 0;
+RTC_DATA_ATTR char lastModified[40]; // of the frame on the panel, empty if the panel shows another screen
+RTC_DATA_ATTR int screen = 0;
+RTC_DATA_ATTR int items[SCREEN_COUNT]; // the server wraps these around
+RTC_DATA_ATTR time_t weatherCheckedAt = 0; // seconds since the last reset, 0 = never
 
 static uint32_t sleepSecs = DEFAULT_SLEEP_SECS;
 static EPaper epaper;
@@ -136,10 +142,9 @@ static void waitForLastPress() {
 
 static void applyPresses() {
   const int steps = buttons[NEXT].presses.exchange(0) - buttons[PREVIOUS].presses.exchange(0);
-  screen += steps;
-  item += buttons[ITEM].presses.exchange(0);
-  // The new screen can be older than the one on the panel, so request it without a date.
-  if (steps != 0) lastModified[0] = '\0';
+  if (steps % SCREEN_COUNT != 0) lastModified[0] = '\0';
+  screen = ((screen + steps) % SCREEN_COUNT + SCREEN_COUNT) % SCREEN_COUNT;
+  items[screen] += buttons[ITEM].presses.exchange(0);
 }
 
 static void enableButtonWakeup() {
@@ -206,29 +211,71 @@ static bool connectWifi() {
   return true;
 }
 
-// Returns true if a new, complete frame is in the panel buffer.
-static bool fetchFrame(String &modified) {
+struct SavedFrame {
+  char modified[sizeof(lastModified)];
+  int item;
+};
+
+static String framePath() { return "/" + String(screen); }
+
+// Returns true if the saved frame of the current screen is in the panel buffer.
+static bool loadFrame(String &modified) {
+  if (!LittleFS.begin(true)) return false;
+  File file = LittleFS.open(framePath(), "r");
+  SavedFrame saved;
+  if (!file || file.size() != sizeof(saved) + FRAME_BYTES) return false;
+  if (file.read(reinterpret_cast<uint8_t *>(&saved), sizeof(saved)) != sizeof(saved)) return false;
+  if (saved.item != items[screen]) return false;
+  saved.modified[sizeof(saved.modified) - 1] = '\0';
+  modified = saved.modified;
+  return file.read(static_cast<uint8_t *>(epaper.getPointer()), FRAME_BYTES) == FRAME_BYTES;
+}
+
+static void saveFrame() {
+  SavedFrame saved = {};
+  strlcpy(saved.modified, lastModified, sizeof(saved.modified));
+  saved.item = items[screen];
+  if (!LittleFS.begin(true)) return;
+  File file = LittleFS.open(framePath(), "w");
+  if (!file) return;
+  // loadFrame() ignores an incomplete file.
+  file.write(reinterpret_cast<const uint8_t *>(&saved), sizeof(saved));
+  file.write(static_cast<const uint8_t *>(epaper.getPointer()), FRAME_BYTES);
+}
+
+static void drawFrame(const String &modified) {
+  static bool started = false;
+  if (!started) epaper.begin();
+  started = true;
+  epaper.update();
+  strlcpy(lastModified, modified.c_str(), sizeof(lastModified));
+}
+
+// Returns true if a new, complete frame is in the panel buffer. An error message from the server isn't worth saving.
+static bool fetchFrame(String &modified, bool pressed, bool &isError) {
   const char *headers[] = {"Last-Modified", "X-Sleep-Seconds"};
   HTTPClient http;
   http.setConnectTimeout(3000);
   http.setTimeout(15000); // the server may have to wait for up to 4 API responses
   http.collectHeaders(headers, 2);
   char url[160];
-  snprintf(url, sizeof(url), "%s?screen=%d&item=%d", FRAME_URL, screen, item);
+  snprintf(url, sizeof(url), "%s?screen=%d&item=%d", FRAME_URL, screen, items[screen]);
   http.begin(url);
   if (lastModified[0] != '\0') http.addHeader("If-Modified-Since", lastModified);
 
   int status = http.GET();
-  // After a button press, the panel still shows the old screen, so don't give up after one failed connection.
-  for (int retry = 0; retry < 2 && status < 0 && lastModified[0] == '\0'; retry++) {
+  // Someone is waiting after a button press or a reset, so don't give up after one failed connection.
+  for (int retry = 0; retry < 2 && status < 0 && (pressed || lastModified[0] == '\0'); retry++) {
     Serial.printf("HTTP %d, trying again\n", status);
     delay(300);
     status = http.GET();
   }
   const long requested = http.header("X-Sleep-Seconds").toInt();
+  isError = requested == 0;
   if (requested >= MIN_SLEEP_SECS && requested <= MAX_SLEEP_SECS) sleepSecs = requested;
+  if (screen == WEATHER_SCREEN && !isError) weatherCheckedAt = time(nullptr);
 
-  Serial.printf("Screen %d, item %d: HTTP %d, %d bytes\n", screen, item, status, http.getSize());
+  Serial.printf("Screen %d, item %d: HTTP %d, %d bytes\n", screen, items[screen], status, http.getSize());
   if (status != HTTP_CODE_OK || http.getSize() != FRAME_BYTES) return false;
 
   modified = http.header("Last-Modified");
@@ -238,21 +285,29 @@ static bool fetchFrame(String &modified) {
 
 static void refresh() {
   sleepSecs = DEFAULT_SLEEP_SECS;
-  const bool connected = connectWifi();
-  if (hasPresses()) waitForLastPress();
+  const bool pressed = hasPresses();
+  if (pressed) waitForLastPress();
   applyPresses();
 
   String modified;
-  const bool hasNewFrame = connected && fetchFrame(modified);
+  const bool outdated = screen == WEATHER_SCREEN &&
+                        (weatherCheckedAt == 0 || time(nullptr) - weatherCheckedAt > WEATHER_MAX_AGE_SECS);
+  if (lastModified[0] == '\0' && !outdated && loadFrame(modified)) {
+    Serial.printf("Screen %d from flash after %lu ms\n", screen, millis());
+    drawFrame(modified);
+    if (hasPresses()) return;
+  }
+
+  bool isError = false;
+  const bool hasNewFrame = connectWifi() && fetchFrame(modified, pressed, isError);
   if (hasPresses()) return; // drawing takes seconds, so skip this screen
   WiFi.mode(WIFI_OFF);
 
   if (hasNewFrame) {
-    static bool started = false;
-    if (!started) epaper.begin();
-    started = true;
-    epaper.update();
-    strlcpy(lastModified, modified.c_str(), sizeof(lastModified));
+    drawFrame(modified);
+    if (!isError) saveFrame();
+  } else if (lastModified[0] == '\0' && loadFrame(modified)) {
+    drawFrame(modified); // better outdated than the wrong screen
   }
 }
 

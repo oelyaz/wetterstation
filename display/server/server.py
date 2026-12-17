@@ -337,6 +337,7 @@ def photo(item):
 
 # The seconds are the time until the display checks the screen again. A button wakes it earlier.
 # None is 1 minute after the next full hour, when the forecast moves on.
+# SCREEN_COUNT in main.cpp must match the length.
 SCREENS = [
     (weather, 600, draw_thermometer),
     (forecast, None, draw_cloud),
