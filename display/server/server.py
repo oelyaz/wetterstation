@@ -256,12 +256,13 @@ def render_markets(markets):
 
 
 def render_photo(path):
-    image, _ = new_image()
     with Image.open(path) as photo:
         photo = ImageOps.exif_transpose(photo).convert("L")
-    # Converting to "1" dithers the gray tones.
-    image.paste(ImageOps.pad(photo, (WIDTH, HEIGHT - BAR), color=255).convert("1"), (0, BAR))
-    return image
+    if photo.width > photo.height:
+        photo = ImageOps.fit(photo, (WIDTH, HEIGHT))  # fills the panel, cuts off the edges
+    else:
+        photo = ImageOps.pad(photo, (WIDTH, HEIGHT), color=255)  # too much of a portrait photo would get lost
+    return photo.convert("1")  # dithers the gray tones
 
 
 def render_error(error):
@@ -364,14 +365,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         render, sleep_seconds, _ = SCREENS[screen]
         with self.lock:
             try:
-                self.update_frame(screen, render(item))
+                image = render(item)
+                if render is not photo:  # photos use the whole panel
+                    draw_bar(image, screen)
+                self.update_frame(screen, image)
                 self.sleep_seconds = sleep_seconds or 3660 - int(time.time()) % 3600
             except Exception as error:
                 traceback.print_exc()
                 if "If-Modified-Since" in self.headers:
                     self.send_error(503)  # the display keeps its current image
                     return
-                self.update_frame(screen, render_error(error))
+                image = render_error(error)
+                draw_bar(image, screen)
+                self.update_frame(screen, image)
         self.path = f"/{screen}{url.path[-4:]}"
         super().do_GET()
 
@@ -381,7 +387,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def update_frame(self, screen, image):
-        draw_bar(image, screen)
         frame = pathlib.Path(self.directory, f"{screen}.bin")
         # An unchanged file keeps its modification time, so the base class answers 304.
         if frame.exists() and frame.read_bytes() == image.tobytes():

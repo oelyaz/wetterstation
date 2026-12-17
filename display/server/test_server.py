@@ -138,18 +138,25 @@ class HandlerTest(unittest.TestCase):
         return response, response.read()
 
     def test_photos_wrap_around_and_unchanged_photos_return_304(self):
-        Image.new("L", (200, 109), 0).save(self.photos / "a.png")
-        Image.new("L", (200, 109), 255).save(self.photos / "b.JPG")
+        Image.new("L", (80, 48), 0).save(self.photos / "a.png")
+        Image.new("L", (80, 48), 255).save(self.photos / "b.JPG")
         (self.photos / "._a.png").write_text("macOS metadata")
         response, black = self.get("/frame.bin?screen=-1&item=0")
         self.assertEqual((response.status, response.headers["X-Sleep-Seconds"]), (200, "86400"))
-        self.assertEqual(black[4500:], bytes(43500))
-        self.assertEqual(self.get("/frame.bin?screen=3&item=1")[1][4500:], b"\xff" * 43500)
+        self.assertEqual(black, bytes(48000))
+        self.assertEqual(self.get("/frame.bin?screen=3&item=1")[1], b"\xff" * 48000)
 
         response, frame = self.get("/frame.bin?screen=7&item=2")
         self.assertEqual(frame, black)
         response, _ = self.get("/frame.bin?screen=3&item=2", If_Modified_Since=response.headers["Last-Modified"])
         self.assertEqual((response.status, response.headers["X-Sleep-Seconds"]), (304, "86400"))
+
+    def test_landscape_photos_fill_the_panel_and_portrait_photos_stay_whole(self):
+        Image.new("L", (400, 300), 0).save(self.photos / "a.png")
+        Image.new("L", (300, 400), 0).save(self.photos / "b.png")
+        self.assertEqual(self.get("/frame.bin?screen=3&item=0")[1], bytes(48000))
+        portrait = Image.frombytes("1", (WIDTH, HEIGHT), self.get("/frame.bin?screen=3&item=1")[1])
+        self.assertEqual(black_pixels(portrait, (0, 0, WIDTH, HEIGHT)), 360 * 480)
 
     def test_error_shows_after_a_screen_change_and_is_503_otherwise(self):
         response, frame = self.get("/frame.bin?screen=3")

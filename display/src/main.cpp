@@ -7,6 +7,10 @@
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
+#include <soc/rtc.h>
+#include <soc/rtc_cntl_reg.h>
+#include <soc/rtc_io_reg.h>
+#include <soc/timer_group_reg.h>
 
 #include <atomic>
 
@@ -18,19 +22,27 @@ constexpr uint32_t MIN_SLEEP_SECS = 60;
 constexpr uint32_t MAX_SLEEP_SECS = 24 * 60 * 60;
 constexpr uint64_t MAX_AWAKE_SECS = 45; // per refresh
 constexpr uint32_t DEBOUNCE_MS = 30;
+constexpr int BOOT_AFTER_MS = 450;  // the chip starts this long after the last press
+constexpr int MAX_STUB_MS = 2000;
+constexpr uint32_t WATCHDOG_KEY = 0x50D83AA1; // unlocks both watchdogs
 constexpr uint32_t NEXT_PRESS_MS = 500; // wait this long for another press before loading a screen
 constexpr gpio_num_t PANEL_POWER = static_cast<gpio_num_t>(TFT_ENABLE);
 
 // The board has a pull-up resistor on each button, so a pressed button reads low.
+constexpr int BUTTON_COUNT = 3;
+RTC_DATA_ATTR int buttonPins[BUTTON_COUNT] = {2, 3, 5}; // previous screen, next screen, next photo
+enum { PREVIOUS, NEXT, ITEM };
+
 struct Button {
-  gpio_num_t pin;
   std::atomic<int> presses; // not handled yet
   volatile uint32_t lastEdgeMs;
 };
-static Button previousButton = {GPIO_NUM_2}; // previous screen
-static Button nextButton = {GPIO_NUM_3};     // next screen
-static Button itemButton = {GPIO_NUM_5};     // next photo
-static Button *const BUTTONS[] = {&previousButton, &nextButton, &itemButton};
+static Button buttons[BUTTON_COUNT];
+
+// Written by the wake stub.
+RTC_DATA_ATTR int stubPresses[BUTTON_COUNT];
+RTC_DATA_ATTR bool stubHeld[BUTTON_COUNT];
+RTC_DATA_ATTR int stubChangedMs[BUTTON_COUNT];
 
 // RTC memory survives deep sleep. A reset clears it, which forces a full scan and a redraw.
 RTC_DATA_ATTR uint8_t apBssid[6];
@@ -42,57 +54,106 @@ RTC_DATA_ATTR int item = 0;
 static uint32_t sleepSecs = DEFAULT_SLEEP_SECS;
 static EPaper epaper;
 
+// The chip runs this right after a wake-up. Booting takes a few hundred ms, and a quick second press would get lost.
+// Flash isn't available here, so everything must be in RTC memory or ROM.
+void RTC_IRAM_ATTR esp_wake_deep_sleep() {
+  esp_default_wake_deep_sleep();
+  const bool byButton = REG_GET_FIELD(RTC_CNTL_SLP_WAKEUP_CAUSE_REG, RTC_CNTL_WAKEUP_CAUSE) & RTC_EXT1_TRIG_EN;
+  const uint32_t wokenBy = REG_GET_FIELD(RTC_CNTL_EXT_WAKEUP1_STATUS_REG, RTC_CNTL_EXT_WAKEUP1_STATUS);
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    stubHeld[i] = byButton && (wokenBy >> buttonPins[i] & 1);
+    stubPresses[i] = stubHeld[i];
+    stubChangedMs[i] = 0;
+  }
+  if (!byButton) return;
+
+  int quietMs = 0;
+  for (int ms = 0; ms < MAX_STUB_MS && quietMs < BOOT_AFTER_MS; ms++) {
+    ets_delay_us(1000);
+    REG_WRITE(TIMG_WDTWPROTECT_REG(0), WATCHDOG_KEY);
+    REG_WRITE(TIMG_WDTFEED_REG(0), 1);
+    REG_WRITE(RTC_CNTL_WDTWPROTECT_REG, WATCHDOG_KEY);
+    REG_SET_BIT(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
+
+    quietMs++;
+    const uint32_t levels = REG_GET_FIELD(RTC_GPIO_IN_REG, RTC_GPIO_IN_NEXT);
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+      const bool held = !(levels >> buttonPins[i] & 1);
+      stubChangedMs[i] = held == stubHeld[i] ? 0 : stubChangedMs[i] + 1;
+      if (stubChangedMs[i] >= 5) { // the contacts bounce
+        stubHeld[i] = held;
+        stubPresses[i] += held;
+      }
+      if (stubHeld[i]) quietMs = 0;
+    }
+  }
+
+  // From here until the app runs, the hardware remembers a falling edge on each pin.
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    REG_SET_FIELD(RTC_GPIO_PIN0_REG + 4 * buttonPins[i], RTC_GPIO_PIN0_INT_TYPE, GPIO_INTR_NEGEDGE);
+  }
+  REG_WRITE(RTC_GPIO_STATUS_W1TC_REG, RTC_GPIO_STATUS_INT_W1TC_M);
+}
+
 static void ARDUINO_ISR_ATTR onButtonEdge(void *arg) {
-  Button *button = static_cast<Button *>(arg);
+  const int i = reinterpret_cast<intptr_t>(arg);
   const uint32_t now = millis();
   // The contacts bounce on press and release, so only an edge after a quiet time counts.
-  if (digitalRead(button->pin) == LOW && now - button->lastEdgeMs > DEBOUNCE_MS) button->presses++;
-  button->lastEdgeMs = now;
+  if (digitalRead(buttonPins[i]) == LOW && now - buttons[i].lastEdgeMs > DEBOUNCE_MS) buttons[i].presses++;
+  buttons[i].lastEdgeMs = now;
 }
 
 static void startButtons() {
-  const uint64_t wokenBy = esp_sleep_get_ext1_wakeup_status(); // 0 after a timer wake-up
-  for (Button *button : BUTTONS) {
-    if (wokenBy & BIT64(button->pin)) button->presses = 1;
-    button->lastEdgeMs = millis();
-    rtc_gpio_hold_dis(button->pin); // deep sleep latches the pin
-    pinMode(button->pin, INPUT);
-    attachInterruptArg(button->pin, onButtonEdge, button, CHANGE);
+  const bool byButton = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1;
+  // Read this for all pins first, because pinMode() turns off the clock of these registers.
+  const uint32_t bootEdges = REG_GET_FIELD(RTC_GPIO_STATUS_REG, RTC_GPIO_STATUS_INT);
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    const int pin = buttonPins[i];
+    rtc_gpio_hold_dis(static_cast<gpio_num_t>(pin));
+    pinMode(pin, INPUT);
+    buttons[i].lastEdgeMs = millis() - NEXT_PRESS_MS; // the wake stub already waited for more presses
+    if (byButton) {
+      const bool duringBoot = (bootEdges >> pin & 1) || (digitalRead(pin) == LOW && !stubHeld[i]);
+      buttons[i].presses = stubPresses[i] + duringBoot;
+      if (duringBoot) buttons[i].lastEdgeMs = millis();
+    }
+    attachInterruptArg(pin, onButtonEdge, reinterpret_cast<void *>(i), CHANGE);
   }
 }
 
 static bool hasPresses() {
-  for (const Button *button : BUTTONS) {
-    if (button->presses != 0) return true;
+  for (const Button &button : buttons) {
+    if (button.presses != 0) return true;
   }
   return false;
 }
 
 static void waitForLastPress() {
-  for (const Button *button : BUTTONS) {
-    while (millis() - button->lastEdgeMs < NEXT_PRESS_MS) delay(10);
+  for (const Button &button : buttons) {
+    while (millis() - button.lastEdgeMs < NEXT_PRESS_MS) delay(10);
   }
 }
 
 static void applyPresses() {
-  const int steps = nextButton.presses.exchange(0) - previousButton.presses.exchange(0);
+  const int steps = buttons[NEXT].presses.exchange(0) - buttons[PREVIOUS].presses.exchange(0);
   screen += steps;
-  item += itemButton.presses.exchange(0);
+  item += buttons[ITEM].presses.exchange(0);
   // The new screen can be older than the one on the panel, so request it without a date.
   if (steps != 0) lastModified[0] = '\0';
 }
 
 static void enableButtonWakeup() {
   uint64_t released = 0;
-  for (const Button *button : BUTTONS) {
+  for (const int pin : buttonPins) {
     // Skip a button that is held down, otherwise it would wake the board all the time.
-    if (digitalRead(button->pin) == HIGH) {
-      released |= BIT64(button->pin);
+    if (digitalRead(pin) == HIGH) {
+      released |= BIT64(pin);
     } else {
       sleepSecs = min(sleepSecs, DEFAULT_SLEEP_SECS); // it works again after the next wake-up
     }
   }
   if (released != 0) esp_sleep_enable_ext1_wakeup(released, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON); // the wake stub reads the pins
 }
 
 static void goToSleep() {
@@ -157,7 +218,13 @@ static bool fetchFrame(String &modified) {
   http.begin(url);
   if (lastModified[0] != '\0') http.addHeader("If-Modified-Since", lastModified);
 
-  const int status = http.GET();
+  int status = http.GET();
+  // After a button press, the panel still shows the old screen, so don't give up after one failed connection.
+  for (int retry = 0; retry < 2 && status < 0 && lastModified[0] == '\0'; retry++) {
+    Serial.printf("HTTP %d, trying again\n", status);
+    delay(300);
+    status = http.GET();
+  }
   const long requested = http.header("X-Sleep-Seconds").toInt();
   if (requested >= MIN_SLEEP_SECS && requested <= MAX_SLEEP_SECS) sleepSecs = requested;
 
@@ -189,12 +256,17 @@ static void refresh() {
   }
 }
 
+// Skips the test of the whole PSRAM, which delays every start.
+bool testSPIRAM() { return true; }
+
 void setup() {
   startButtons(); // first, so that quick presses count
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(PANEL_POWER);
 
   Serial.begin(115200);
+  Serial.printf("Presses at start: previous %d, next %d, photo %d\n", buttons[PREVIOUS].presses.load(),
+                buttons[NEXT].presses.load(), buttons[ITEM].presses.load());
 
   // Backstop: the panel driver waits for BUSY without a timeout, which would drain the battery.
   esp_timer_handle_t backstop;
