@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import threading
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from PIL import Image
@@ -23,13 +23,13 @@ def history(hours, celsius=lambda hour: -10 + hour):
 
 def forecast_from(start):
     return {
-        "data_day": {
-            "time": [str(start + timedelta(days=day)) for day in range(7)],
-            "pictocode": [1, 3, 5, 7, 8, 9, 11],
-            "temperature_max": [4.2, 12.0, -0.4, 31.5, 8.0, -12.6, 1.0],
-            "temperature_min": [-3.1, 2.0, -5.0, 19.0, 2.0, -18.2, -1.0],
-            "precipitation": [0.0, 0.0, 0.1, 4.2, 23.7, 8.0, 2.5],
-            "precipitation_probability": [0, 5, 20, 70, 100, 85, 60],
+        "data_1h": {
+            "time": [str(start + timedelta(hours=hour)) for hour in range(8)],
+            "pictocode": [1, 1, 7, 16, 31, 27, 24, 35],
+            "isdaylight": [1, 1, 1, 1, 1, 0, 0, 0],
+            "temperature": [4.2, 12.0, -0.4, 31.5, 8.0, -12.6, 1.0, 0.0],
+            "precipitation": [0.0, 0.0, 0.1, 4.2, 23.7, 8.0, 2.5, 0.0],
+            "precipitation_probability": [0, 5, 20, 70, 100, 85, 60, 10],
         }
     }
 
@@ -71,12 +71,20 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(local(datetime(2026, 1, 1, 12)).hour, 13)
         self.assertEqual(local(datetime(2026, 7, 1, 12)).hour, 14)
 
-    def test_forecast_starts_today(self):
-        image = render_forecast(forecast_from(date(2026, 1, 14)), NOW.date())
-        self.assertGreater(black_pixels(image, (15, 90, 125, 440)), 0)
-        self.assertEqual(black_pixels(image, (680, 90, 790, 440)), 0)  # yesterday is gone, so 6 days are left
+    def test_forecast_starts_with_the_next_hour(self):
+        now = NOW.replace(tzinfo=UTC)
+        column = (20, 90, 120, 440)  # the first hour
+        image = render_forecast(forecast_from(now), now + timedelta(minutes=10))
+        self.assertGreater(black_pixels(image, (680, 90, 790, 440)), 0)  # 7 hours
+        later = render_forecast(forecast_from(now), now + timedelta(minutes=70))
+        self.assertEqual(black_pixels(later, (680, 90, 790, 440)), 0)  # 6 hours are left
+        second = image.crop((130, 90, 230, 440))
+        self.assertEqual(later.crop(column).tobytes(), second.tobytes())
         with self.assertRaises(LookupError):
-            render_forecast(forecast_from(date(2026, 1, 1)), NOW.date())
+            render_forecast(forecast_from(now), now + timedelta(hours=7))
+
+    def test_every_hourly_pictocode_has_an_icon(self):
+        self.assertEqual(sorted(server.ICONS), list(range(1, 36)))
 
     def test_one_missing_market_keeps_the_others(self):
         prices = [{"date": f"2026-01-{day:02}", "close": 1 + day / 100} for day in range(1, 15)]
@@ -92,7 +100,7 @@ class RenderTest(unittest.TestCase):
             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock),
             mock.patch.object(server.traceback, "print_exc"),
         ):
-            for clock, requests in ((5, 1), (6 * 3600, 1), (6 * 3600 + 5, 2), (9 * 3600, 2)):
+            for clock, requests in ((5, 1), (8 * 3600, 1), (8 * 3600 + 5, 2), (11 * 3600, 2)):
                 self.assertEqual(server.fetch_json("http://test"), [1])
                 self.assertEqual(urlopen.call_count, requests)
 

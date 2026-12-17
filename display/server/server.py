@@ -35,7 +35,7 @@ DAY = timedelta(hours=24)
 PHOTOS = pathlib.Path("/photos")
 PHOTO_TYPES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 
-FORECAST_URL = "https://my.meteoblue.com/packages/basic-day?lat=48.137&lon=11.575&asl=520&apikey="
+FORECAST_URL = "https://my.meteoblue.com/packages/basic-1h?lat=48.137&lon=11.575&asl=520&timeformat=iso8601&apikey="
 MARKETS_URL = "https://eodhd.com/api/eod/{}?fmt=json&api_token="
 MARKETS = {  # title: (symbol, number format)
     "ESGV in USD": ("ESGV.US", ",.2f"),
@@ -43,31 +43,20 @@ MARKETS = {  # title: (symbol, number format)
     "DAX": ("GDAXI.INDX", ",.0f"),
     "1 EUR in USD": ("EURUSD.FOREX", ".4f"),
 }
-# Meteoblue's daily pictocodes, as the parts of the icon.
+# Meteoblue's hourly pictocodes, as the parts of the icon.
 ICONS = {
-    1: "sun", 2: "sun cloud", 3: "sun cloud", 4: "cloud", 5: "fog", 6: "cloud rain", 7: "sun cloud rain",
-    8: "cloud rain bolt", 9: "cloud snow", 10: "sun cloud snow", 11: "cloud rain snow", 12: "cloud rain",
-    13: "cloud snow", 14: "cloud rain", 15: "cloud snow", 16: "cloud rain", 17: "cloud snow",
-}  # fmt: skip
-
-# The subscriber stores battery messages as rows without any values, so skip those.
-LATEST = """
-    SELECT timestamp, celsius, humidity_rh, hpa FROM climate
-    WHERE num_nulls(celsius, humidity_rh, hpa) = 0 ORDER BY id DESC LIMIT 1
-"""
-HISTORY = """
-    SELECT date_bin('10 minutes', timestamp, TIMESTAMP '2000-01-01') AS bin, avg(celsius) FROM climate
-    WHERE celsius IS NOT NULL AND timestamp > %s GROUP BY bin ORDER BY bin
-"""
-
-
-def read_database():
-    with psycopg.connect(connect_timeout=3) as connection:
-        latest = connection.execute(LATEST).fetchone()
-        if latest is None:
-            raise LookupError("The climate table has no readings")
-        return latest, connection.execute(HISTORY, [latest[0] - DAY]).fetchall()
-
+    "sun": (1, 2, 3, 4, 5, 6, 13, 14, 15),
+    "sun cloud": (7, 8, 9, 10, 11, 12),
+    "fog": (16, 17, 18),
+    "cloud": (19, 20, 21, 22),
+    "cloud rain": (23, 25, 33),
+    "cloud snow": (24, 26, 29, 34),
+    "cloud rain bolt": (27, 28, 30),
+    "sun cloud rain": (31,),
+    "sun cloud snow": (32,),
+    "cloud rain snow": (35,),
+}
+ICONS = {code: parts for parts, codes in ICONS.items() for code in codes}
 
 responses = {}  # URL: (when to fetch again, data)
 
@@ -83,7 +72,7 @@ def fetch_json(url):
     try:
         with urlopen(Request(url, headers={"User-Agent": "weather-display"}), timeout=3) as response:
             data = json.load(response)
-        wait = timedelta(hours=6)
+        wait = timedelta(hours=8)
     except (OSError, ValueError):
         traceback.print_exc()  # keep the old data
         wait = timedelta(hours=3)
@@ -157,8 +146,11 @@ def render_weather(latest, history, now):
 
 def draw_icon(draw, x, y, parts):
     """Draws a weather icon of about 90x90 pixels around (x, y)."""
+    cx, cy, radius = (x + 16, y - 18, 15) if "cloud" in parts else (x, y, 20)
+    if "moon" in parts:
+        draw.circle((cx, cy), radius + 6, BLACK)
+        draw.circle((cx - radius * 0.6, cy - radius * 0.4), radius + 1, WHITE)
     if "sun" in parts:
-        cx, cy, radius = (x + 16, y - 18, 15) if "cloud" in parts else (x, y, 20)
         for angle in range(0, 360, 45):
             dx, dy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
             near, far = radius + 6, radius + 15
@@ -184,28 +176,27 @@ def draw_icon(draw, x, y, parts):
             draw.line([(x + dx, y + 24), (x + dx - 8, y + 40)], BLACK, width=3)
 
 
-def render_forecast(forecast, today):
-    columns = ("time", "pictocode", "temperature_max", "temperature_min", "precipitation", "precipitation_probability")
-    days = list(zip(*(forecast["data_day"][column] for column in columns)))
-    days = [day for day in days if date.fromisoformat(day[0]) >= today][:7]
-    if not days:
-        raise LookupError("The forecast has no days from today on")
+def render_forecast(forecast, now):
+    columns = ("time", "pictocode", "isdaylight", "temperature", "precipitation", "precipitation_probability")
+    hours = zip(*(forecast["data_1h"][column] for column in columns))
+    hours = [(datetime.fromisoformat(time), *values) for time, *values in hours]
+    hours = [hour for hour in hours if hour[0] > now][:7]
+    if not hours:
+        raise LookupError("The forecast has no hours from now on")
 
     image, draw = new_image()
     small, medium, large = (ImageFont.load_default(size) for size in (20, 32, 46))
-    draw.text((30, 48), "Munich forecast", BLACK, medium, anchor="ls")
-    draw.text((RIGHT, 48), "Source: meteoblue", BLACK, small, anchor="rs")
-    for index, (day, code, high, low, rain, probability) in enumerate(days):
-        day, x = date.fromisoformat(day), 70 + 110 * index
+    draw.text((30, 48), "Munich, next 7 hours", BLACK, medium, anchor="ls")
+    for index, (hour, code, daylight, celsius, rain, probability) in enumerate(hours):
+        x = 70 + 110 * index
         if index:
             draw.line([(x - 55, 90), (x - 55, 440)], BLACK)
-        draw.text((x, 115), "Today" if day == today else f"{day:%a}", BLACK, medium, anchor="ms")
-        draw.text((x, 145), f"{day:%b} {day.day}", BLACK, small, anchor="ms")
-        draw_icon(draw, x, 205, ICONS.get(code, ""))
-        draw.text((x, 315), f"{high:z.0f}°", BLACK, large, anchor="ms")
-        draw.text((x, 360), f"{low:z.0f}°", BLACK, medium, anchor="ms")
-        draw.text((x, 405), f"{rain:.1f} mm", BLACK, small, anchor="ms")
-        draw.text((x, 432), f"{probability:.0f}%", BLACK, small, anchor="ms")
+        draw.text((x, 125), f"{hour.astimezone(TIMEZONE):%H:%M}", BLACK, medium, anchor="ms")
+        icon = ICONS.get(code, "")
+        draw_icon(draw, x, 210, icon if daylight else icon.replace("sun", "moon"))
+        draw.text((x, 330), f"{celsius:z.0f}°", BLACK, large, anchor="ms")
+        draw.text((x, 395), f"{rain:.1f} mm", BLACK, small, anchor="ms")
+        draw.text((x, 425), f"{probability:.0f}%", BLACK, small, anchor="ms")
     return image
 
 
@@ -225,7 +216,7 @@ def render_markets(markets):
             continue
 
         end, last = prices[-1]
-        prices = [(day, close) for day, close in prices if end - day <= timedelta(days=365)]
+        prices = [(day, close) for day, close in prices if end - day <= timedelta(days=92)]
         start, low, high = prices[0][0], min(close for _, close in prices), max(close for _, close in prices)
         draw.text((right, top + 32), f"{end:%b} {end.day}", BLACK, small, anchor="rs")
         draw.text((left, top + 78), f"{last:{style}}", BLACK, large, anchor="ls")
@@ -238,7 +229,7 @@ def render_markets(markets):
             for day, close in prices
         ]
         draw.line(line, BLACK, width=2)
-        draw.text((left, top + 225), f"Since {start:%b %Y}", BLACK, small, anchor="ls")
+        draw.text((left, top + 225), f"Since {start:%b} {start.day}", BLACK, small, anchor="ls")
         draw.text((right, top + 225), f"{low:{style}} to {high:{style}}", BLACK, small, anchor="rs")
     return image
 
@@ -265,7 +256,7 @@ def forecast(item):
     data = fetch_json(FORECAST_URL + os.environ["METEOBLUE_API_KEY"])
     if data is None:
         raise LookupError("Meteoblue sent no forecast, see the server log")
-    return render_forecast(data, datetime.now(TIMEZONE).date())
+    return render_forecast(data, datetime.now(UTC))
 
 
 def markets(item):
@@ -283,7 +274,8 @@ def photo(item):
 
 
 # The seconds are the time until the display checks the screen again. A button wakes it earlier.
-SCREENS = [(weather, 600), (forecast, 3600), (markets, 3600), (photo, 86400)]
+# None is 1 minute after the next full hour, when the forecast moves on.
+SCREENS = [(weather, 600), (forecast, None), (markets, 3600), (photo, 86400)]
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -306,7 +298,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         with self.lock:
             try:
                 self.update_frame(render.__name__, render(item))
-                self.sleep_seconds = sleep_seconds
+                self.sleep_seconds = sleep_seconds or 3660 - int(time.time()) % 3600
             except Exception as error:
                 traceback.print_exc()
                 if "If-Modified-Since" in self.headers:
