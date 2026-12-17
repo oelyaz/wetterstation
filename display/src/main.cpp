@@ -43,14 +43,14 @@ static bool waitForWifi(uint32_t timeoutMs) {
 }
 
 static bool connectWifi() {
-  IPAddress ip, gateway, netmask;
-  if (!ip.fromString(STATIC_IP) || !gateway.fromString(GATEWAY_IP) || !netmask.fromString(NETMASK)) {
+  IPAddress ip, netmask;
+  if (!ip.fromString(STATIC_IP) || !netmask.fromString(NETMASK)) {
     Serial.println("Invalid IP address in config.h");
     return false;
   }
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.config(ip, gateway, netmask);
+  WiFi.config(ip, IPAddress(0, 0, 0, 0), netmask); // no gateway: LAN only
 
   if (apChannel != 0) {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD, apChannel, apBssid);
