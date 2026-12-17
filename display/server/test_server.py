@@ -71,6 +71,13 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(local(datetime(2026, 1, 1, 12)).hour, 13)
         self.assertEqual(local(datetime(2026, 7, 1, 12)).hour, 14)
 
+    def test_weather_screen_reads_the_database(self):
+        with mock.patch.object(server.psycopg, "connect") as connect:
+            result = connect.return_value.__enter__.return_value.execute.return_value
+            result.fetchone.return_value = (NOW, 1.0, 50.0, 1000.0)
+            result.fetchall.return_value = history([23.5, 24])
+            self.assertEqual(len(server.weather(0).tobytes()), 48000)
+
     def test_forecast_starts_with_the_next_hour(self):
         now = NOW.replace(tzinfo=UTC)
         column = (20, 90, 120, 440)  # the first hour

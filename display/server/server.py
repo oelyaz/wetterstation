@@ -58,6 +58,25 @@ ICONS = {
 }
 ICONS = {code: parts for parts, codes in ICONS.items() for code in codes}
 
+# The subscriber stores battery messages as rows without any values, so skip those.
+LATEST = """
+    SELECT timestamp, celsius, humidity_rh, hpa FROM climate
+    WHERE num_nulls(celsius, humidity_rh, hpa) = 0 ORDER BY id DESC LIMIT 1
+"""
+HISTORY = """
+    SELECT date_bin('10 minutes', timestamp, TIMESTAMP '2000-01-01') AS bin, avg(celsius) FROM climate
+    WHERE celsius IS NOT NULL AND timestamp > %s GROUP BY bin ORDER BY bin
+"""
+
+
+def read_database():
+    with psycopg.connect(connect_timeout=3) as connection:
+        latest = connection.execute(LATEST).fetchone()
+        if latest is None:
+            raise LookupError("The climate table has no readings")
+        return latest, connection.execute(HISTORY, [latest[0] - DAY]).fetchall()
+
+
 responses = {}  # URL: (when to fetch again, data)
 
 
